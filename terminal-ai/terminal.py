@@ -7,13 +7,29 @@ DANGEROUS_COMMANDS = ["rm -rf /", ":(){ :|:& };:", "dd if=/dev/zero", "mkfs", "f
 
 class TerminalAI:
     def __init__(self, api_key: str = None):
-        self.client = Anthropic(api_key=api_key or os.getenv("ANTHROPIC_API_KEY"))
+        # Validate API key on startup
+        api_key = api_key or os.getenv("ANTHROPIC_API_KEY")
+        if not api_key:
+            print("\n⚠️  ANTHROPIC_API_KEY not found!")
+            print("Set it with: export ANTHROPIC_API_KEY=\"your-key\"")
+            print("Get your key: https://console.anthropic.com/\n")
+            sys.exit(1)
+        
+        try:
+            self.client = Anthropic(api_key=api_key)
+        except Exception as e:
+            print(f"\n❌ Failed to initialize API client: {e}\n")
+            sys.exit(1)
+        
         self.os_info = f"{platform.system()} {platform.release()}"
 
     def generate_command(self, description: str, safe_mode: bool = True) -> dict:
         """Generate shell command from natural language."""
+        # Handle empty input
+        if not description or not description.strip():
+            return {"error": "⚠️  Please describe what you'd like to do!"}
+        
         prompt = f"""Convert this request to a shell command:
-
 "{description}"
 
 System: {self.os_info}
@@ -31,17 +47,30 @@ COMMAND: <the exact command>
 EXPLANATION: <what it does>
 RISKS: <any warnings or "None">
 """
-
-        response = self.client.messages.create(
-            model="claude-3-5-sonnet-20241022",
-            max_tokens=1024,
-            messages=[{"role": "user", "content": prompt}]
-        )
-
+        
+        try:
+            response = self.client.messages.create(
+                model="claude-3-5-sonnet-20241022",
+                max_tokens=1024,
+                messages=[{"role": "user", "content": prompt}]
+            )
+        except Exception as e:
+            # Network error with retry logic
+            print(f"\n🔴 API Error: {str(e)}")
+            print("Retrying...\n")
+            try:
+                response = self.client.messages.create(
+                    model="claude-3-5-sonnet-20241022",
+                    max_tokens=1024,
+                    messages=[{"role": "user", "content": prompt}]
+                )
+            except Exception as retry_error:
+                return {"error": f"❌ Failed to reach API after retry: {str(retry_error)}"}
+        
         content = response.content[0].text
         lines = content.split('\n')
-
         command, explanation, risks = "", "", "None"
+        
         for line in lines:
             if line.startswith("COMMAND:"):
                 command = line.replace("COMMAND:", "").strip()
@@ -49,48 +78,48 @@ RISKS: <any warnings or "None">
                 explanation = line.replace("EXPLANATION:", "").strip()
             elif line.startswith("RISKS:"):
                 risks = line.replace("RISKS:", "").strip()
-
+        
         if not command:
             command = lines[0].strip()
             explanation = " ".join(lines[1:]).strip()
-
+        
         is_dangerous = any(dangerous in command.lower() for dangerous in DANGEROUS_COMMANDS)
         if safe_mode and is_dangerous:
             return {"error": "⛔ Dangerous command blocked by safe mode", "command": command, "risks": "CRITICAL"}
-
+        
         return {"command": command, "explanation": explanation, "risks": risks}
 
     def execute_command(self, command: str, confirm: bool = True) -> dict:
         """Execute a shell command with optional confirmation."""
         if confirm:
-            response = input(f"\n❓ Execute: {command}\n   Proceed? [y/N]: ")
+            response = input(f"\n❓ Execute: {command}\n Proceed? [y/N]: ")
             if response.lower() not in ['y', 'yes']:
                 return {"cancelled": True}
-
+        
         try:
+            # Add timeout for long-running commands
             result = subprocess.run(command, shell=True, capture_output=True, text=True, timeout=30)
             return {"stdout": result.stdout, "stderr": result.stderr, "returncode": result.returncode}
         except subprocess.TimeoutExpired:
-            return {"error": "Command timed out (30s limit)"}
+            return {"error": "⏱️  Command timed out (30s limit) - operation cancelled"}
         except Exception as e:
-            return {"error": str(e)}
+            return {"error": f"❌ Execution failed: {str(e)}"}
 
     def interactive_mode(self):
         """Start interactive terminal AI session."""
-        print("🤖 Terminal AI - Type your requests in natural language")
+        print("\n🤖 Terminal AI - Type your requests in natural language")
         print("   Commands: 'exit', 'quit' to leave | 'safe on/off' to toggle safe mode")
         print(f"   Safe mode: ON | OS: {self.os_info}\n")
-
         safe_mode = True
-
+        
         while True:
             try:
                 user_input = input("💭 What do you want to do? ").strip()
-
+                
                 if user_input.lower() in ['exit', 'quit']:
                     print("👋 Goodbye!")
                     break
-
+                
                 if user_input.lower() == 'safe off':
                     safe_mode = False
                     print("⚠️  Safe mode: OFF (use caution!)")
@@ -99,36 +128,35 @@ RISKS: <any warnings or "None">
                     safe_mode = True
                     print("✅ Safe mode: ON")
                     continue
-
+                
                 result = self.generate_command(user_input, safe_mode)
-
                 if "error" in result:
                     print(f"\n{result['error']}\n")
                     continue
-
+                
                 print(f"\n💻 Command: {result['command']}")
                 print(f"📖 Explanation: {result['explanation']}")
                 if result['risks'] != "None":
                     print(f"⚠️  Risks: {result['risks']}")
-
+                
                 exec_result = self.execute_command(result['command'])
-
                 if exec_result.get("cancelled"):
                     print("❌ Cancelled\n")
                 elif "error" in exec_result:
-                    print(f"❌ Error: {exec_result['error']}\n")
+                    print(f"\n{exec_result['error']}\n")
                 else:
                     if exec_result['stdout']:
                         print(f"\n📤 Output:\n{exec_result['stdout']}")
                     if exec_result['stderr']:
                         print(f"\n⚠️  Errors:\n{exec_result['stderr']}")
                     print()
-
+            
             except KeyboardInterrupt:
                 print("\n👋 Goodbye!")
                 break
             except Exception as e:
-                print(f"❌ Error: {e}\n")
+                print(f"\n❌ Unexpected error: {str(e)}")
+                print("Please try again.\n")
 
 def main():
     parser = argparse.ArgumentParser(description="Terminal AI - Natural language shell commands")
@@ -136,22 +164,24 @@ def main():
     parser.add_argument("--execute", action="store_true", help="Execute without confirmation")
     parser.add_argument("--unsafe", action="store_true", help="Disable safe mode")
     args = parser.parse_args()
-
-    ai = TerminalAI()
-
+    
+    try:
+        ai = TerminalAI()
+    except SystemExit:
+        sys.exit(1)
+    
     if args.request:
         request = " ".join(args.request)
         result = ai.generate_command(request, safe_mode=not args.unsafe)
-
         if "error" in result:
             print(result['error'])
             sys.exit(1)
-
+        
         print(f"\n💻 Command: {result['command']}")
         print(f"📖 {result['explanation']}")
         if result['risks'] != "None":
             print(f"⚠️  {result['risks']}\n")
-
+        
         if args.execute:
             exec_result = ai.execute_command(result['command'], confirm=False)
             if exec_result.get('stdout'):
